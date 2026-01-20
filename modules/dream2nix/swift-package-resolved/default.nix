@@ -7,6 +7,19 @@
   l = lib // builtins;
   cfg = config.swift-package-resolved;
 
+  writers = import ../../../pkgs/writers {
+    inherit lib;
+    inherit
+      (config.deps)
+      bash
+      coreutils
+      gawk
+      path
+      writeScript
+      writeScriptBin
+      ;
+  };
+
   simpleTranslate2 = import ../../../lib/internal/simpleTranslate2.nix {inherit lib;};
 
   translate = import ./translate.nix {
@@ -18,31 +31,33 @@
     inherit (cfg) source packageResolvedFile packageName packageVersion;
   };
 
+  # Get locked sources from the lock file (contains pre-computed hashes)
+  lockedSources = config.lock.content.swiftSources.dependencies or {};
+
   # Filter sources to only include git dependencies (not the root package)
   gitSources = l.filterAttrs (
     name: versions:
       l.any (sourceSpec: sourceSpec.type == "git") (l.attrValues versions)
   ) (dreamLock.sources or {});
 
-  # Fetch each git dependency
-  # Uses builtins.fetchGit which doesn't require pre-computed hashes
-  # For reproducible builds, users should use the lock mechanism
+  # Fetch each git dependency using pre-computed hashes from the lock file
+  # This makes evaluation pure (no --impure needed)
   fetchGitDep = name: versions:
-    l.mapAttrs (version: sourceSpec:
-      builtins.fetchGit ({
-          url = sourceSpec.url;
-          submodules = false;
-        }
-        // (
-          # If we have a semver version, use it as a tag ref for better compatibility
-          # Otherwise fall back to allRefs for branch/commit-based versions
-          if l.match "[0-9]+\\.[0-9]+.*" version != null
-          then {ref = "refs/tags/${version}";}
-          else {
-            rev = sourceSpec.rev;
-            allRefs = true;
-          }
-        )))
+    l.mapAttrs (version: sourceSpec: let
+      locked =
+        lockedSources.${
+          name
+        } or (throw ''
+          Dependency '${name}' not found in lock file.
+          Run: nix run .#<package>.lock
+        '');
+    in
+      config.deps.fetchgit {
+        url = sourceSpec.url;
+        rev = sourceSpec.rev;
+        hash = locked.hash;
+        fetchSubmodules = false;
+      })
     versions;
 
   # Build vendored deps map: { identity = fetchedSource; }
@@ -84,20 +99,54 @@ in {
     inherit dreamLock vendoredDeps;
   };
 
+  # Lock file field - runs fetchSwiftSourcesScript to prefetch all dependencies
+  lock.fields.swiftSources = {
+    script = config.deps.fetchSwiftSourcesScript;
+  };
+
+  # Invalidate the lock file when Package.resolved changes
+  lock.invalidationData = {
+    swift = {
+      packageResolvedHash = l.hashString "sha256" (l.readFile (
+        if cfg.packageResolvedFile != null
+        then cfg.packageResolvedFile
+        else cfg.source + "/Package.resolved"
+      ));
+    };
+  };
+
   # Dependencies from nixpkgs
   deps = {nixpkgs, ...}:
     l.mapAttrs (_: l.mkOverride 997) {
       inherit
         (nixpkgs)
+        bash
+        coreutils
+        fetchgit
+        gawk
+        gitMinimal
+        nix-prefetch-git
+        path
+        python3
+        stdenv
         swift
         swiftpm
-        stdenv
+        writeScript
+        writeScriptBin
         ;
       inherit
         (nixpkgs.darwin.apple_sdk.frameworks)
         Foundation
         Security
         ;
+      # Script to prefetch Swift dependencies and compute hashes
+      fetchSwiftSourcesScript = import ./fetchSwiftSources.nix {
+        inherit lib;
+        inherit (cfg) source packageResolvedFile;
+        inherit (config.paths) findRoot;
+        inherit (config.deps) python3 nix-prefetch-git gitMinimal coreutils;
+        inherit (writers) writePureShellScript;
+      };
     };
 
   # Configure mkDerivation
